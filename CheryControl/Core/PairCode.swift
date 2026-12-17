@@ -12,11 +12,13 @@ import CryptoKit
 enum PairCode {
     enum Failure: LocalizedError, Equatable {
         case unsupportedType
+        case unsupportedNameType
         case shortAdvertisement
         case randomFallback
         var errorDescription: String? {
             switch self {
             case .unsupportedType: return "当前仅验证了配对类型 2，请先核对本车配对配置。"
+            case .unsupportedNameType: return "这辆车的蓝牙名称类型尚未支持，不能套用现有名称规则。"
             case .shortAdvertisement: return "本车广播数据不足，暂不能计算配对码。"
             case .randomFallback: return "当前广播落入原厂随机兜底分支，请重新获取本车广播，不发送猜测码。"
             }
@@ -26,14 +28,24 @@ enum PairCode {
     struct Configuration: Equatable, CustomStringConvertible, CustomDebugStringConvertible {
         let target: SelfKeyTarget
         let pairCodeType: Int
-        init(rawIdentifier: String, advertisedSuffix: String, pairCodeType: Int) throws {
+        let bleNameType: Int
+        init(rawIdentifier: String, advertisedSuffix: String, pairCodeType: Int, bleNameType: Int = 2) throws {
             guard pairCodeType == 2 else { throw Failure.unsupportedType }
+            guard bleNameType == 1 || bleNameType == 2 else { throw Failure.unsupportedNameType }
             let advertised = advertisedSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
             let suffix = advertised.uppercased().hasPrefix("CHR") ? String(advertised.dropFirst(3)) : advertised
-            target = try SelfKeyTarget(rawIdentifier: rawIdentifier, advertisedSuffix: suffix)
+            let target = try SelfKeyTarget(rawIdentifier: rawIdentifier, advertisedSuffix: suffix)
+            if bleNameType == 2 {
+                let expected = SelfKeyTarget.derivedSuffix(forRaw: target.rawIdentifier)
+                guard expected == target.advertisedSuffix else {
+                    throw SelfKeyTarget.ValidationError.mismatch(expected: expected)
+                }
+            }
+            self.target = target
             self.pairCodeType = pairCodeType
+            self.bleNameType = bleNameType
         }
-        var description: String { "PairCode.Configuration(type: \(pairCodeType),[redacted])" }
+        var description: String { "PairCode.Configuration(type: \(pairCodeType),nameType: \(bleNameType),[redacted])" }
         var debugDescription: String { description }
     }
 

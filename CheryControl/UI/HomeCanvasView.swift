@@ -43,9 +43,9 @@ struct HomeCanvasView<Content: View>: View {
     var body: some View {
         canvas(editable: false)
             .accessibilityHidden(editorPresented)
-            .onChange(of: editRequest) { _, _ in beginEditing() }
+            .onChangeCompat(of: editRequest) { _, _ in beginEditing() }
             .fullScreenCover(isPresented: $editorPresented) { editorScreen }
-            .onChange(of: draft) { old, new in
+            .onChangeCompat(of: draft) { old, new in
                 guard let old, new != nil else { undo = []; redo = []; replaying = false; return }
                 if replaying { replaying = false; return }
                 undo.append(old); if undo.count > 60 { undo.removeFirst() }; redo = []
@@ -64,7 +64,7 @@ struct HomeCanvasView<Content: View>: View {
                 }
             }
             if configuration.blocks.isEmpty {
-                ContentUnavailableView {
+                AppUnavailableView {
                     Label("搭建你的主页", systemImage: "square.grid.2x2")
                 } description: { Text("添加车况、常用操作或车辆贴纸，自由搭配。") }
                 actions: { Button("添加第一个组件") { if !editable { beginEditing() }; library = true }.buttonStyle(.borderedProminent) }
@@ -319,7 +319,7 @@ private struct HomeBlockEditor: View {
                     }.frame(maxHeight: 180).clipped()
                 }
                 Section("基础设置") {
-                    TextField("组件名称（可留空）", text: $block.title).onChange(of: block.title) { _, v in block.title = String(v.prefix(40)) }
+                    TextField("组件名称（可留空）", text: $block.title).onChangeCompat(of: block.title) { _, v in block.title = String(v.prefix(40)) }
                     if ["overview", "tyres", "windows", "custom"].contains(block.kind) {
                         LabeledContent("宽度", value: "整行")
                     } else {
@@ -411,7 +411,7 @@ private struct HomeTagEditor: View {
             Form {
                 Section("标签内容与位置") {
                     Picker("绑定车况", selection: $tag.source) { ForEach(values.keys.sorted(), id: \.self) { Text(HomeCanvasFields.names[$0] ?? $0).tag($0) } }
-                    TextField("前缀", text: $tag.prefix).onChange(of: tag.prefix) { _, v in tag.prefix = String(v.prefix(40)) }
+                    TextField("前缀", text: $tag.prefix).onChangeCompat(of: tag.prefix) { _, v in tag.prefix = String(v.prefix(40)) }
                     Toggle("锁定拖动", isOn: $tag.locked)
                     LabeledContent("横向位置") { Slider(value: $tag.x, in: 0...1) }
                     LabeledContent("纵向位置") { Slider(value: $tag.y, in: 0...1) }

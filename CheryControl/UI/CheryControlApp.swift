@@ -49,7 +49,7 @@ import UIKit
                 .environment(\.appAccent, theme.color)
                 .preferredColorScheme(preferredScheme)
                 .onAppear { applyWindowAppearance(colorSchemeMode) }
-                .onChange(of: colorSchemeMode) { _, next in applyWindowAppearance(next) }
+                .onChangeCompat(of: colorSchemeMode) { _, next in applyWindowAppearance(next) }
                 .task {
                     WatchPhoneBridge.shared.publish(model: model)
                     CheryAppShortcuts.updateAppShortcutParameters()

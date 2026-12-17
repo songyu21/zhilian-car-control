@@ -90,7 +90,7 @@ struct ThemeSettingsView: View {
             }
         }.navigationTitle("主题与显示")
             .onAppear { input = "#" + theme.hex }
-            .onChange(of: input) { _, value in if ThemeRGB(hex: value) != nil { theme.setHex(value) } }
-            .onChange(of: theme.hex) { _, value in if ThemeRGB(hex: input)?.hex != value { input = "#" + value } }
+            .onChangeCompat(of: input) { _, value in if ThemeRGB(hex: value) != nil { theme.setHex(value) } }
+            .onChangeCompat(of: theme.hex) { _, value in if ThemeRGB(hex: input)?.hex != value { input = "#" + value } }
     }
 }

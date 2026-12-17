@@ -140,7 +140,7 @@ struct ControlAreaView: View {
                         }
 
                         if allItems.isEmpty {
-                            ContentUnavailableView("暂无匹配功能", systemImage: "magnifyingglass", description: Text("试试其他关键词。"))
+                            AppUnavailableView("暂无匹配功能", systemImage: "magnifyingglass", description: Text("试试其他关键词。"))
                                 .padding(.top, 40)
                         }
                     }
@@ -398,7 +398,7 @@ struct ControlLibraryView: View {
             } else {
                 Section("全部功能") { ForEach(items, id: \.action) { item in destination(item) } }
             }
-            if items.isEmpty { ContentUnavailableView("暂无匹配功能", systemImage: "line.3.horizontal.decrease.circle", description: Text("请调整搜索条件或开启分类显示开关。")) }
+            if items.isEmpty { AppUnavailableView("暂无匹配功能", systemImage: "line.3.horizontal.decrease.circle", description: Text("请调整搜索条件或开启分类显示开关。")) }
             Section("当前边界") {
                 Text("STSP 增加座椅、寻车、天窗、充电启停、方向盘加热与前挡除霜适配，具体硬件和账号权限以车辆及服务端为准。智云电动尾门待硬件确认，机械解锁单独提供。")
             }
@@ -519,7 +519,7 @@ struct ControlConfigurationView: View {
             if control.action == "seat" {
                 Section {
                     Picker("调整项目", selection: $seatMode) { Text("加热").tag("Heating"); Text("通风").tag("Airy") }.pickerStyle(.segmented)
-                        .onChange(of: seatMode) { _, mode in
+                        .onChangeCompat(of: seatMode) { _, mode in
                             for key in Array(values.keys) where ControlParameterOptions.seatTitle(key) != nil && !key.hasSuffix(mode) { values.removeValue(forKey: key) }
                         }
                     ForEach(fields.filter { $0.hasSuffix(seatMode) }, id: \.self) { key in
@@ -681,7 +681,7 @@ struct VehicleDataBrowser: View {
                 Section("原始车辆数据") { Text(output).font(.caption.monospaced()).textSelection(.enabled) }
             }
         }.navigationTitle("数据与权限")
-            .onChange(of: key) { _, _ in tripResult = nil; output = "选择查询项目后点击查询。不会发送车辆控制。" }
+            .onChangeCompat(of: key) { _, _ in tripResult = nil; output = "选择查询项目后点击查询。不会发送车辆控制。" }
     }
 }
 

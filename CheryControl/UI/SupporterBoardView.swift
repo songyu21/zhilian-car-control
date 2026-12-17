@@ -86,7 +86,7 @@ struct SupporterBoardView: View {
                     }
 
                     if feedURL == nil {
-                        ContentUnavailableView(
+                        AppUnavailableView(
                             "公示名单准备中",
                             systemImage: "heart.text.clipboard",
                             description: Text("尚未配置云端 JSON 地址，暂时无法获取记录。")
@@ -112,7 +112,7 @@ struct SupporterBoardView: View {
                             Spacer()
                         }
                     } else if loaded && entries.isEmpty {
-                        ContentUnavailableView(
+                        AppUnavailableView(
                             "虚位以待",
                             systemImage: "crown",
                             description: Text("成为第一位点亮荣耀榜的支持者吧。")
@@ -222,7 +222,7 @@ struct SupporterBoardView: View {
         .navigationTitle("打赏榜")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
-        .onChange(of: scenePhase) { _, phase in
+        .onChangeCompat(of: scenePhase) { _, phase in
             if phase == .active { Task { await load() } }
         }
     }

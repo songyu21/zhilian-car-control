@@ -167,8 +167,13 @@ enum SelfPairingConfigurationStore {
         if let cloud { try validateCloud(cloud, expectedName: expected) }
         let preferredRaw = nonempty(fresh?.rawBLEIdentifier) ?? cloud?.target.rawIdentifier
         let declaredType = fresh?.pairCodeType ?? cloud?.pairCodeType
+        // 云端当前下发的名称类型优先：类型 1 的实测广播后缀不一定等于
+        // SHA256(raw) 派生值；只有类型 2 才强制自洽。
+        let declaredNameType = cloud?.bleNameType ?? fresh?.bleNameType
+        let effectiveNameType = declaredNameType ?? 2
         if let raw = preferredRaw, let type = declaredType {
-            return try PairCode.Configuration(rawIdentifier: raw, advertisedSuffix: expected, pairCodeType: type)
+            return try PairCode.Configuration(rawIdentifier: raw, advertisedSuffix: expected,
+                pairCodeType: type, bleNameType: effectiveNameType)
         }
 
         if let stored = defaults.object(forKey: cachePrefix + vin) {
@@ -178,6 +183,7 @@ enum SelfPairingConfigurationStore {
             let savedName = try canonicalName(name)
             let target = try SelfKeyTarget(rawIdentifier: raw, advertisedSuffix: String(savedName.dropFirst(3)))
             let type = explicitInteger(record["pairCodeType"])
+            let nameType = declaredNameType ?? explicitInteger(record["bleNameType"]) ?? 2
             if let cloud {
                 // A new explicit manual confirmation can fill a missing cloud
                 // type, but only for the exact same VIN, target and raw bytes.
@@ -188,12 +194,13 @@ enum SelfPairingConfigurationStore {
                       confirmed == target.rawIdentifier,
                       preferredRaw.flatMap(SelfKeyTarget.normalized) == target.rawIdentifier,
                       let type else { throw ConfigurationError.missingType }
-                return try PairCode.Configuration(rawIdentifier: target.rawIdentifier, advertisedSuffix: expected, pairCodeType: type)
+                return try PairCode.Configuration(rawIdentifier: target.rawIdentifier, advertisedSuffix: expected,
+                    pairCodeType: type, bleNameType: nameType)
             }
             guard savedName == expected else { throw ConfigurationError.targetMismatch }
             guard let type = declaredType ?? type else { throw ConfigurationError.missingType }
             return try PairCode.Configuration(rawIdentifier: preferredRaw ?? target.rawIdentifier,
-                advertisedSuffix: expected, pairCodeType: type)
+                advertisedSuffix: expected, pairCodeType: type, bleNameType: nameType)
         }
 
         // Raw-only legacy entries never imply type 2. With a current cloud
@@ -204,20 +211,71 @@ enum SelfPairingConfigurationStore {
             guard let type = declaredType ?? explicitInteger(defaults.object(forKey: legacyTypePrefix + vin)) else {
                 throw ConfigurationError.missingType
             }
-            return try PairCode.Configuration(rawIdentifier: raw, advertisedSuffix: expected, pairCodeType: type)
+            return try PairCode.Configuration(rawIdentifier: raw, advertisedSuffix: expected,
+                pairCodeType: type, bleNameType: effectiveNameType)
         }
         if fresh == nil, !profiles.isEmpty { throw ConfigurationError.expiredProfile }
         throw ConfigurationError.missingIdentifier
     }
 
+    /// 实车广播名与本机保存的不一致时自愈：只有当这个广播名正好等于
+    /// 「CHR + SHA256(本车原始 ID)」时才接受，说明本车就是类型 2 规则，
+    /// 之前保存的后缀属于别的来源（写错或抄了别的车），可以安全纠正。
+    @discardableResult
+    static func healAdvertisedName(_ advertised: String, vin: String) throws -> Bool {
+        let vin = try canonicalVIN(vin)
+        let name = try canonicalName(advertised)
+        let defaults = UserDefaults.standard
+        let fresh = freshProfile(vin: vin)
+        let cloud = try cloudRecord(vin: vin)
+        var cachedRecord = defaults.dictionary(forKey: cachePrefix + vin)
+            .flatMap { $0["vin"] as? String == vin ? $0 : nil }
+        let raw = nonempty(fresh?.rawBLEIdentifier)
+            ?? cloud?.target.rawIdentifier
+            ?? cachedRecord.flatMap { $0["rawIdentifier"] as? String }.flatMap(nonempty)
+            ?? nonempty(defaults.string(forKey: legacyRawPrefix + vin))
+        guard let raw else { throw ConfigurationError.missingIdentifier }
+        guard let normalized = SelfKeyTarget.normalized(raw) else {
+            throw SelfKeyTarget.ValidationError.badIdentifier
+        }
+        let derived = try canonicalName("CHR" + SelfKeyTarget.derivedSuffix(forRaw: normalized))
+        guard derived == name else { return false }
+
+        // 1) 本地 DK 配置：把广播名后缀改成实车值，名称类型记为 2。
+        if var profile = fresh {
+            profile.bleSuffix = String(name.dropFirst(3))
+            profile.bleNameType = 2
+            try DKProfileStore.saveLocal(profile, expectedVIN: vin)
+        }
+        // 2) 云端资料缓存与 3) 本机配对缓存同步纠正。
+        var cloudRecordNew = cloud == nil ? nil : defaults.dictionary(forKey: cloudPrefix + vin)
+        if cloudRecordNew != nil {
+            cloudRecordNew?["expectedName"] = name
+            cloudRecordNew?["bleNameType"] = 2
+            defaults.set(cloudRecordNew, forKey: cloudPrefix + vin)
+        }
+        if cachedRecord != nil {
+            cachedRecord?["expectedName"] = name
+            cachedRecord?["bleNameType"] = 2
+            cachedRecord?["rawIdentifier"] = normalized
+            cachedRecord?["confirmedRawIdentifier"] = normalized
+            defaults.set(cachedRecord, forKey: cachePrefix + vin)
+        }
+        defaults.set(normalized, forKey: legacyRawPrefix + vin)
+        return true
+    }
+
     static func save(rawIdentifier: String, type: Int, vin: String, expectedName: String) throws {
         let vin = try canonicalVIN(vin)
         let expected = try Self.expectedName(vin: vin, explicitName: expectedName)
+        let fresh = freshProfile(vin: vin)
+        let cloud = try cloudRecord(vin: vin)
+        if let fresh { try validateProfile(fresh, expectedName: expected) }
+        if let cloud { try validateCloud(cloud, expectedName: expected) }
+        let nameType = cloud?.bleNameType ?? fresh?.bleNameType ?? 2
         let configuration = try PairCode.Configuration(rawIdentifier: rawIdentifier,
-            advertisedSuffix: expected, pairCodeType: type)
-        if let fresh = freshProfile(vin: vin) { try validateProfile(fresh, expectedName: expected) }
-        if let cloud = try cloudRecord(vin: vin) {
-            try validateCloud(cloud, expectedName: expected)
+            advertisedSuffix: expected, pairCodeType: type, bleNameType: nameType)
+        if let cloud {
             guard cloud.target.rawIdentifier == configuration.target.rawIdentifier else { throw ConfigurationError.targetMismatch }
         }
         let defaults = UserDefaults.standard
@@ -225,7 +283,8 @@ enum SelfPairingConfigurationStore {
             "version": 1, "vin": vin, "expectedName": expected,
             "rawIdentifier": configuration.target.rawIdentifier,
             "confirmedRawIdentifier": configuration.target.rawIdentifier,
-            "pairCodeType": type
+            "pairCodeType": type,
+            "bleNameType": nameType
         ], forKey: cachePrefix + vin)
         defaults.set(configuration.target.rawIdentifier, forKey: legacyRawPrefix + vin)
         defaults.set(type, forKey: legacyTypePrefix + vin)
@@ -247,7 +306,9 @@ enum SelfPairingConfigurationStore {
 
     private static func validateCloud(_ record: CloudRecord, expectedName: String) throws {
         guard record.target.advertisedName == expectedName else { throw ConfigurationError.targetMismatch }
-        if let type = record.bleNameType, type != 2 { throw ConfigurationError.unsupportedNameType }
+        // 云端记录里的广播名是明确的 expectedName，不靠 bleNameType 推导；
+        // 类型 1（本车服务端实测值）与类型 2 都放行，其它未知类型仍拒绝。
+        if let type = record.bleNameType, ![1, 2].contains(type) { throw ConfigurationError.unsupportedNameType }
         if let type = record.pairCodeType, type != 2 { throw PairCode.Failure.unsupportedType }
     }
 
@@ -260,7 +321,13 @@ enum SelfPairingConfigurationStore {
     }
     private static func validateProfile(_ profile: DKProfile, expectedName: String) throws {
         if let knownName = try profileTargetName(profile), knownName != expectedName { throw ConfigurationError.targetMismatch }
-        if let type = profile.bleNameType, type != 2 { throw ConfigurationError.unsupportedNameType }
+        // 只有 bleSuffix 为空、必须从原始 ID 推导广播名时，bleNameType 才必须为 2
+        // （由 derivedName 把守）。后缀已明确写死时，类型 1 也放行。
+        if nonempty(profile.bleSuffix) == nil {
+            if let type = profile.bleNameType, type != 2 { throw ConfigurationError.unsupportedNameType }
+        } else if let type = profile.bleNameType, ![1, 2].contains(type) {
+            throw ConfigurationError.unsupportedNameType
+        }
         if let type = profile.pairCodeType, type != 2 { throw PairCode.Failure.unsupportedType }
     }
     private static func profileTargetName(_ profile: DKProfile) throws -> String? {

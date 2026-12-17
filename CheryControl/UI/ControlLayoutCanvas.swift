@@ -194,7 +194,7 @@ private struct ResizeControlTile: View {
         .overlay {
             RoundedRectangle(cornerRadius: appearance.cornerRadius).stroke(reordering ? themeAccent : .clear, lineWidth: 2).allowsHitTesting(false)
         }
-        .onChange(of: reordering) { old, new in if old && !new { cancelled() } }
+        .onChangeCompat(of: reordering) { old, new in if old && !new { cancelled() } }
         .accessibilityAction(named: "上移") { nudge(false) }
         .accessibilityAction(named: "下移") { nudge(true) }
         .overlay(alignment: growLeft ? .topTrailing : .topLeading) {

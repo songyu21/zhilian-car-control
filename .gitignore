@@ -52,3 +52,7 @@ ops/supporter-board/data/
 .dk-secrets/
 ops/.dk-profile-secrets.json
 ops/backup/
+
+# Local Xcode build output
+build/
+sdk/**/build/

@@ -11,7 +11,15 @@ struct DigitalKeyView: View {
     @State private var confirmingInitialize = false
     @State private var confirmingClaim = false
     @State private var confirmingClaimAll = false
+    @State private var confirmingRefresh = false
+    @State private var confirmingSwitchAccount = false
     @State private var showSteps = false
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
 
     private var vin: String { model.selected?.vin ?? "" }
     private var licenseReady: Bool { KeyAccessGate.unlocked(vin: vin) }
@@ -80,6 +88,21 @@ struct DigitalKeyView: View {
                 Text("领取需要联网并登记本机身份。请确认登录的是拥有这辆车钥匙权限的账号。")
             }
 
+            materialExpirySection
+
+            if service.hasMaterial, licenseReady, !model.isDemo {
+                Section {
+                    Button {
+                        confirmingSwitchAccount = true
+                    } label: {
+                        Label("切换账号并重新领取", systemImage: "person.2.arrow.trianglehead.counterclockwise")
+                    }
+                    .disabled(service.busy || vin.isEmpty || !vinAuthorized)
+                } footer: {
+                    Text("更换了登录账号（例如使用被授权的另一个手机号）时用这里：会清掉上一账号的开通会话和旧钥匙材料，再按当前账号重新走 00 → 35 → 31/01。")
+                }
+            }
+
             Section("当前状态") {
                 Text(userMessage).font(.callout)
                 Button("重新检查领取状态") {
@@ -92,6 +115,8 @@ struct DigitalKeyView: View {
                 }
                 .disabled(service.busy || vin.isEmpty || !vinAuthorized || model.isDemo || !licenseReady)
             }
+
+            maintenanceSection
 
             if service.hasMaterial {
                 Section {
@@ -139,7 +164,11 @@ struct DigitalKeyView: View {
         .background(StudioTheme(scheme: colorScheme).background)
         .task {
             service.loadLocalState()
-            if !model.isDemo { await service.syncAccount(vin: vin) }
+            if !model.isDemo {
+                await service.syncAccount(vin: vin)
+                // 剩余不足 12 小时（或已过期）且当前有网时，打开页面就静默续领一次。
+                await service.autoRenewIfNeeded(vin: vin)
+            }
         }
         .confirmationDialog("初始化本机蓝牙钥匙身份？", isPresented: $confirmingInitialize, titleVisibility: .visible) {
             Button("确认初始化") { Task { await service.initializeIdentity(vin: vin) } }
@@ -153,6 +182,23 @@ struct DigitalKeyView: View {
         } message: {
             Text("会向钥匙服务请求并在本机保存钥匙材料。请确认账号和车辆正确，并保持设备解锁。")
         }
+        .confirmationDialog("重新领取临时钥匙？", isPresented: $confirmingRefresh, titleVisibility: .visible) {
+            Button("确认重新领取") { Task { await service.refreshKey(vin: vin) } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会先备份本机旧钥匙材料，再重新查询并领取一次（op 31，被 2017 拒绝时自动改走 op 01）；失败会自动恢复旧材料。不会改动本机身份与登录态。")
+        }
+        .confirmationDialog("切换为当前登录账号并重新领取？", isPresented: $confirmingSwitchAccount, titleVisibility: .visible) {
+            Button("确认切换并重新领取") {
+                Task {
+                    service.resetProvisioningSession()
+                    await claimAll()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会清理上一账号留下的开通会话，替换本机旧钥匙材料，并按当前账号重新登记本机身份和领取钥匙。不会退出当前奇瑞账号。")
+        }
         .confirmationDialog("领取这台车的钥匙？", isPresented: $confirmingClaimAll, titleVisibility: .visible) {
             Button("确认领取") { Task { await claimAll() } }
             Button("取消", role: .cancel) {}
@@ -162,6 +208,59 @@ struct DigitalKeyView: View {
     }
 
     private var pageTitle: String { "领取钥匙" }
+
+    @ViewBuilder private var materialExpirySection: some View {
+        if service.hasMaterial, let at = service.materialDownloadedAt {
+            let claimed = Self.dateFormatter.string(from: at)
+            let expires = Self.dateFormatter.string(from: at.addingTimeInterval(24 * 3600))
+            let temp = service.materialIsTemporary
+            Section {
+                LabeledContent("领取时间", value: claimed)
+                if temp == true {
+                    LabeledContent("预计到期", value: expires)
+                } else if temp == false {
+                    LabeledContent("钥匙类型", value: "op 31 直领（长期/授权钥匙）")
+                    Text("不是 24 小时临时钥匙；实际有效期由车辆/账号授权决定，页面不再按领取时间 +24 小时估算。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("这是旧版本保存的材料，未记录领取方式。重新领取一次后会显示是 op 31 直领还是临时钥匙。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Button {
+                    confirmingRefresh = true
+                } label: {
+                    Label(temp == false ? "重新领取/刷新钥匙" : "立即重新领取钥匙", systemImage: "arrow.clockwise.circle")
+                }
+                .disabled(service.busy || vin.isEmpty || !vinAuthorized || model.isDemo || !licenseReady)
+            } header: {
+                Text(temp == true ? "临时钥匙有效期（约 24 小时）" : "当前钥匙")
+            } footer: {
+                Text(temp == true
+                     ? "服务端没有直领钥匙（op 31 被 2017 拒绝）时才回退 op 01 临时钥匙。App 联网打开且剩余不足 12 小时会自动续领；地下车库无网时请出门前联网打开一次 App。"
+                     : "若领取提示里没有“业务码 2017 / 临时钥匙”，说明 op 31 已经直领成功，不属于 24 小时临时钥匙。")
+            }
+        }
+    }
+
+    @ViewBuilder private var maintenanceSection: some View {
+        Section {
+            NavigationLink {
+                IngeekVendorView(authorizationOnly: true)
+            } label: {
+                Label("修改本车蓝牙配置", systemImage: "slider.horizontal.3")
+            }
+            .disabled(service.busy)
+            Button("清理开通会话") {
+                service.resetProvisioningSession()
+            }
+            .disabled(service.busy)
+            Text("只清理本机开通会话（Authorization 与领取尝试记录），保留本机私钥和已领取材料。之前领取失败被挡住时，清理后点「重新检查领取状态」可重走 00 → 35 → 31。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("维护")
+        }
+    }
 
     private var userMessage: String {
         if model.isDemo { return "演示模式不领取钥匙。请登录拥有车辆钥匙权限的账号后使用。" }
@@ -175,7 +274,7 @@ struct DigitalKeyView: View {
             return "尚未领取钥匙。确认当前账号和车辆后，点击「领取钥匙」。"
         }
         if service.message.hasPrefix("本机保存的开通会话属于另一个账号") {
-            return "账号或设备信息已变化，暂时不能继续领取。请通过「问题反馈」提供记录后处理。"
+            return "检测到本机保存的开通会话属于上一个登录账号。请点「清理开通会话」后再点「切换账号并重新领取」，或直接点下方「切换账号并重新领取」。"
         }
         return service.message
     }
@@ -228,7 +327,12 @@ struct DigitalKeyView: View {
         guard service.step != .idle, service.step != .uncertain else { return }
         await service.queryKeyStatus(vin: vin)
         guard service.allowsDownload, service.step != .uncertain else { return }
-        await service.claimKey(vin: vin)
+        if service.hasMaterial {
+            // 账号切换后旧材料还在，先备份再替换，走 35 → 31/01 同一套流程。
+            await service.refreshKey(vin: vin)
+        } else {
+            await service.claimKey(vin: vin)
+        }
     }
 }
 

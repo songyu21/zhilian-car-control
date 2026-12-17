@@ -90,7 +90,7 @@ struct WidgetHelpView: View {
         }.navigationTitle("桌面小组件").navigationBarTitleDisplayMode(.inline)
             .onAppear { checkSharedState() }
             .task { notificationStatus = await WidgetFeedback.shared.authorizationText() }
-            .onChange(of: scenePhase) { _, phase in
+            .onChangeCompat(of: scenePhase) { _, phase in
                 if phase == .active { Task { notificationStatus = await WidgetFeedback.shared.authorizationText() } }
             }
     }

@@ -100,7 +100,7 @@ struct DigitalKeyBLEView: View {
         }
         .navigationTitle("车旁蓝牙握手")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: scenePhase) { _, value in
+        .onChangeCompat(of: scenePhase) { _, value in
             if value != .active { ble.reportBackgroundStop() }
         }
     }

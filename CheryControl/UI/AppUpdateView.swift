@@ -74,7 +74,7 @@ struct AppUpdateView: View {
         .background(StudioTheme(scheme: colorScheme).background)
         .onAppear { service.appeared() }
         .onDisappear { service.disappeared() }
-        .onChange(of: scenePhase) { _, phase in if phase == .background { service.cancel() } }
+        .onChangeCompat(of: scenePhase) { _, phase in if phase == .background { service.cancel() } }
         .sheet(item: $sharedPackage, onDismiss: { service.finishedSharing() }) { package in
             UpdatePackageShareSheet(fileURL: package.fileURL) { sharedPackage = nil }
         }

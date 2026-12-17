@@ -18,6 +18,10 @@ struct HomeQuickActionsSettingsView: View {
             }
             Section("已配置 · 拖动排序或左滑删除") {
                 ForEach(items) { item in
+                    let vehicleName = item.displayVehicleName
+                    let vehicleSuffix = String(item.vehicleID.suffix(4))
+                    let providerTitle = item.provider?.title ?? ""
+                    let subtitle = [vehicleName, vehicleSuffix, providerTitle].filter { !$0.isEmpty }.joined(separator: " · ")
                     NavigationLink {
                         HomeQuickActionEditor(existing: item) { updated in
                             if let index = items.firstIndex(where: { $0.id == updated.id }) { items[index] = updated; persist() }
@@ -25,7 +29,7 @@ struct HomeQuickActionsSettingsView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(item.title, systemImage: item.action?.icon ?? "app")
-                            Text(item.displayVehicleName + " · " + String(item.vehicleID.suffix(4)) + " · " + (item.provider?.title ?? "")).font(.caption).foregroundStyle(.secondary)
+                            Text(subtitle).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }.onMove { items.move(fromOffsets: $0, toOffset: $1); persist() }
@@ -105,8 +109,8 @@ private struct HomeQuickActionEditor: View {
                 } else { vehicleID = model.selected?.controlID ?? cars.first?.controlID ?? "" }
                 if model.provider == .qq { temperature = 25; minutes = 5 }
             }
-            .onChange(of: vehicleID) { _, _ in if !actions.contains(action) { action = .lock; title = "" } }
-            .onChange(of: action) { old, new in if title.isEmpty || title == old.title { title = new.title } }
+            .onChangeCompat(of: vehicleID) { _, _ in if !actions.contains(action) { action = .lock; title = "" } }
+            .onChangeCompat(of: action) { old, new in if title.isEmpty || title == old.title { title = new.title } }
             .alert("无法保存", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) { Button("好") {} } message: { Text(failure ?? "") }
     }
 }

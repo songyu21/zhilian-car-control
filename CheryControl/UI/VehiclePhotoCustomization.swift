@@ -204,7 +204,7 @@ struct VehiclePhotoCalibratorView: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .onChange(of: selectedItem) { _, newItem in
+            .onChangeCompat(of: selectedItem) { _, newItem in
                 guard let newItem else { return }
                 Task {
                     if let data = try? await newItem.loadTransferable(type: Data.self) {

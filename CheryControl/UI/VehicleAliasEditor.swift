@@ -13,7 +13,7 @@ struct VehicleAliasEditor: View {
         Form {
             Section("车辆别名") {
                 TextField("例如：我的艾瑞泽8", text: $alias)
-                    .onChange(of: alias) { _, value in
+                    .onChangeCompat(of: alias) { _, value in
                         if value.count > 30 { alias = String(value.prefix(30)) }
                     }
                 Text("仅保存在本机，最多 30 个字；留空恢复原名称。首页和 Siri 会使用这个名称，车辆仍按 VIN 识别。")

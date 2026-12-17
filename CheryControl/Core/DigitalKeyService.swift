@@ -3,6 +3,7 @@ import CheryBLEKeySDK
 import CheryVehicleSDK
 import Combine
 import Foundation
+import Network
 import Security
 
 /// 领料（00 初始化 / 35 查询 / 31 领取）要用的互操作参数。
@@ -100,6 +101,9 @@ public final class DigitalKeyService: ObservableObject {
     @Published public private(set) var busy = false
     @Published public private(set) var fingerprint = ""
     @Published public private(set) var hasMaterial = false
+    @Published public private(set) var materialDownloadedAt: Date?
+    /// true=op 01 临时钥匙（约 24h）；false=op 31 直领长期/授权钥匙；nil=旧记录未标注。
+    @Published public private(set) var materialIsTemporary: Bool?
     @Published public private(set) var accountTail = ""
 
     private var client: IngeekProvisioningClient?
@@ -149,10 +153,15 @@ public final class DigitalKeyService: ObservableObject {
         } catch {
             fingerprint = ""
         }
-        if let store = try? IngeekAuthorizedKeyStore(namespace: DigitalKeyConstants.authorizedNamespace) {
-            hasMaterial = (try? store.load()) != nil
+        if let store = try? IngeekAuthorizedKeyStore(namespace: DigitalKeyConstants.authorizedNamespace),
+           let existing = try? store.load() {
+            hasMaterial = true
+            materialDownloadedAt = existing.downloadedAt
+            materialIsTemporary = existing.isTemporaryFallback
         } else {
             hasMaterial = false
+            materialDownloadedAt = nil
+            materialIsTemporary = nil
         }
     }
 
@@ -279,13 +288,112 @@ public final class DigitalKeyService: ObservableObject {
             let store = try IngeekAuthorizedKeyStore(namespace: DigitalKeyConstants.authorizedNamespace)
             let receipt = try await client.downloadAndSave(vin: vin, identity: identity, store: store)
             hasMaterial = true
+            materialDownloadedAt = Self.readDownloadedAt(from: store) ?? Date()
+            materialIsTemporary = (try? store.load())?.isTemporaryFallback ?? true
             let status = await client.status()
             apply(status)
             step = .saved
-            message = "✅ 钥匙材料已下载并通过本机校验（\(receipt.keyBits) 位，VIN 尾号 \(receipt.vinSuffix)）。\n还没有和车做过蓝牙握手，也不代表能解锁。"
+            message = "✅ 钥匙材料已下载并通过本机校验（\(receipt.keyBits) 位，VIN 尾号 \(receipt.vinSuffix)）。\n" + status.message + "\n还没有和车做过蓝牙握手，也不代表能解锁。"
         } catch {
             message = Self.explain(error)
         }
+    }
+
+    // MARK: - 临时钥匙续期
+
+    /// 删除本机旧材料，清掉这台车的领取尝试记录，然后同一次操作里重新走 35 → 31/01 领取。
+    /// 用于 op 01 临时钥匙（约 24 小时有效）过期后重新领取；不动本机身份与开通会话。
+    public func refreshKey(vin: String) async {
+        guard !busy else { return }
+        guard requireAuthorization(vin: vin, boundClient: true) else { return }
+        guard let client else { message = "先读取账号。"; return }
+        busy = true
+        defer { busy = false }
+        let store: IngeekAuthorizedKeyStore
+        do { store = try IngeekAuthorizedKeyStore(namespace: DigitalKeyConstants.authorizedNamespace) }
+        catch { message = Self.explain(error); return }
+        let backup = try? store.snapshotData()
+        func restoreBackup() {
+            if let backup {
+                try? store.restore(backup)
+                hasMaterial = true
+                materialDownloadedAt = Self.readDownloadedAt(from: store) ?? materialDownloadedAt
+                materialIsTemporary = (try? store.load())?.isTemporaryFallback ?? materialIsTemporary
+            }
+        }
+        do {
+            try store.delete()
+            hasMaterial = false
+            materialDownloadedAt = nil
+            try await client.clearDownloadAttempt(vin: vin)
+            let status = try await client.keyStatus(vin: vin)
+            apply(status)
+            guard status.allowsDownload else {
+                restoreBackup()
+                message = status.message
+                return
+            }
+            let identity = try identity()
+            let receipt = try await client.downloadAndSave(vin: vin, identity: identity, store: store)
+            hasMaterial = true
+            materialDownloadedAt = Self.readDownloadedAt(from: store) ?? Date()
+            materialIsTemporary = (try? store.load())?.isTemporaryFallback ?? true
+            let latest = await client.status()
+            apply(latest)
+            step = .saved
+            let kind = materialIsTemporary == true
+                ? "本次为 op 01 临时钥匙（约 24 小时有效）。"
+                : "op 31 直领成功（长期/授权钥匙，不再是 24 小时临时钥匙）。"
+            message = "✅ 已重新领取钥匙材料（\(receipt.keyBits) 位，VIN 尾号 \(receipt.vinSuffix)）。\n" + kind + "\n" + latest.message
+        } catch {
+            // 续期失败（比如断网、服务端临时拒绝）时恢复旧材料，别把原本还能用的钥匙删没了。
+            restoreBackup()
+            message = Self.explain(error) + (hasMaterial ? "\n旧钥匙材料已保留，无需重新登录。" : "")
+        }
+    }
+
+    /// 到期前自动联网续领：剩余不足 12 小时（或已过期）时，在 App 联网打开期间静默重新走 35 → 31/01。
+    /// 失败会保留旧材料；地下车库等无网环境直接跳过，不等待超时。
+    @discardableResult
+    public func autoRenewIfNeeded(vin: String, renewBeforeHours: Double = 12) async -> Bool {
+        guard !busy, !vin.isEmpty else { return false }
+        loadLocalState()
+        guard hasMaterial, let at = materialDownloadedAt else { return false }
+        // 已确认是 op31 直领的长期/授权钥匙就不做 24 小时临时续期。
+        guard materialIsTemporary != false else { return false }
+        let remaining = at.addingTimeInterval(24 * 3600).timeIntervalSinceNow
+        guard remaining <= renewBeforeHours * 3600 else { return false }
+        guard await Self.networkReachable() else { return false }
+        if client == nil || clientVIN != vin {
+            await syncAccount(vin: vin)
+        }
+        guard client != nil, !busy else { return false }
+        await refreshKey(vin: vin)
+        return message.hasPrefix("✅")
+    }
+
+    private static func networkReachable(timeout: TimeInterval = 1.5) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "cn.local.CheryControl.network-check")
+            var resumed = false
+            func finish(_ value: Bool) {
+                guard !resumed else { return }
+                resumed = true
+                monitor.cancel()
+                continuation.resume(returning: value)
+            }
+            monitor.pathUpdateHandler = { path in
+                finish(path.status == .satisfied)
+            }
+            monitor.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout) { finish(false) }
+        }
+    }
+
+    private static func readDownloadedAt(from store: IngeekAuthorizedKeyStore) -> Date? {
+        guard let existing = try? store.load() else { return nil }
+        return existing.downloadedAt
     }
 
     // MARK: - 清理

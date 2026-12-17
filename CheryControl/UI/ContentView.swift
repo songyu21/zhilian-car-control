@@ -356,8 +356,8 @@ struct LoginView: View {
                 Task { await model.completeSMSChallenge(request, result: result, currentPhone: phone) }
             }
         }
-        .onChange(of: phone) { _, _ in model.cancelSMSChallenge() }
-        .onChange(of: useSMS) { _, enabled in
+        .onChangeCompat(of: phone) { _, _ in model.cancelSMSChallenge() }
+        .onChangeCompat(of: useSMS) { _, enabled in
             if !enabled { model.cancelSMSChallenge() }
         }
         .onDisappear { model.cancelSMSChallenge() }
@@ -630,7 +630,7 @@ struct GarageView: View {
                     .padding(.bottom, 10)
                 } else {
                     Spacer()
-                    ContentUnavailableView(
+                    AppUnavailableView(
                         "暂无绑定车辆",
                         systemImage: "car.2",
                         description: Text("点击右上角刷新，或检查官方 App 绑定状态。")
@@ -1185,7 +1185,7 @@ struct VehicleTabView: View {
                             .overlay(RoundedRectangle(cornerRadius: 20).stroke(theme.borderGradient, lineWidth: 1))
                             .shadow(color: theme.cardShadow, radius: 10, y: 4)
                         } else {
-                            ContentUnavailableView("暂无绑定车辆", systemImage: "car.2")
+                            AppUnavailableView("暂无绑定车辆", systemImage: "car.2")
                                 .padding(.top, 60)
                         }
                     }
@@ -2451,16 +2451,24 @@ private struct LocationSheet: View {
                 if loading {
                     ProgressView("正在获取车辆位置…")
                 } else if let coordinate {
-                    Map(initialPosition: .region(MKCoordinateRegion(
-                        center: coordinate,
-                        span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
-                    ))) {
-                        Marker(model.selected?.name ?? "爱车", systemImage: "car.fill", coordinate: coordinate)
-                            .tint(theme.accent)
+                    if #available(iOS 17.0, *) {
+                        Map(initialPosition: .region(MKCoordinateRegion(
+                            center: coordinate,
+                            span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
+                        ))) {
+                            Marker(model.selected?.name ?? "爱车", systemImage: "car.fill", coordinate: coordinate)
+                                .tint(theme.accent)
+                        }
+                        .ignoresSafeArea(edges: .bottom)
+                    } else {
+                        Map(coordinateRegion: .constant(MKCoordinateRegion(
+                            center: coordinate,
+                            span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
+                        )))
+                        .ignoresSafeArea(edges: .bottom)
                     }
-                    .ignoresSafeArea(edges: .bottom)
                 } else {
-                    ContentUnavailableView(
+                    AppUnavailableView(
                         "暂无位置信息",
                         systemImage: "location.slash",
                         description: Text(model.locationError ?? "请确认车辆已开启定位上报。")

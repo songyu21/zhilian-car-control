@@ -35,8 +35,8 @@ struct SelfKeyTarget: Equatable {
     init(rawIdentifier: String, advertisedSuffix: String) throws {
         guard let raw = Self.normalized(rawIdentifier) else { throw ValidationError.badIdentifier }
         guard let suffix = Self.normalized(advertisedSuffix) else { throw ValidationError.badSuffix }
-        let expected = Self.derivedSuffix(forRaw: raw)
-        guard expected == suffix else { throw ValidationError.mismatch(expected: expected) }
+        // 广播名后缀是否必须等于 SHA256(raw) 由上层按 bleNameType 决定：
+        // 类型 2 必须自洽；类型 1（云端实测广播名）允许两者不同。
         self.rawIdentifier = raw
         self.advertisedSuffix = suffix
     }

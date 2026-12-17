@@ -16,14 +16,27 @@ struct RecentTripCard: View {
         }
         Section("行程轨迹") {
             if !trip.points.isEmpty {
-                Map {
-                    if trip.points.count > 1 {
-                        MapPolyline(coordinates: trip.points.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) })
-                            .stroke(.blue, lineWidth: 3)
+                if #available(iOS 17.0, *) {
+                    Map {
+                        if trip.points.count > 1 {
+                            MapPolyline(coordinates: trip.points.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) })
+                                .stroke(.blue, lineWidth: 3)
+                        }
+                        if let start = trip.points.first { Marker("起点", coordinate: .init(latitude: start.latitude, longitude: start.longitude)) }
+                        if let end = trip.points.last { Marker("终点", coordinate: .init(latitude: end.latitude, longitude: end.longitude)) }
                     }
-                    if let start = trip.points.first { Marker("起点", coordinate: .init(latitude: start.latitude, longitude: start.longitude)) }
-                    if let end = trip.points.last { Marker("终点", coordinate: .init(latitude: end.latitude, longitude: end.longitude)) }
-                }.frame(height: 240)
+                    .frame(height: 240)
+                } else {
+                    let coordinates = trip.points.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+                    let latitudes = coordinates.map(\.latitude)
+                    let longitudes = coordinates.map(\.longitude)
+                    let center = CLLocationCoordinate2D(latitude: (latitudes.min()! + latitudes.max()!) / 2,
+                                                        longitude: (longitudes.min()! + longitudes.max()!) / 2)
+                    let region = MKCoordinateRegion(center: center, span: MKCoordinateSpan(
+                        latitudeDelta: max(0.01, (latitudes.max()! - latitudes.min()!) * 1.5),
+                        longitudeDelta: max(0.01, (longitudes.max()! - longitudes.min()!) * 1.5)))
+                    Map(coordinateRegion: .constant(region)).frame(height: 240)
+                }
                 Text("仅展示有效轨迹，坐标系未确认，地图可能存在偏移。")
                     .font(.caption).foregroundStyle(.secondary)
             } else {

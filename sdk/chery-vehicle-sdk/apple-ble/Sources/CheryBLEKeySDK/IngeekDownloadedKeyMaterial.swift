@@ -72,6 +72,8 @@ public struct IngeekAuthorizedKeyImport: CustomStringConvertible, CustomDebugStr
     private struct Record: Codable {
         let version: Int;let targetFingerprint: String;let targetDeviceID: String
         let vin: String;let downloadedAt: String;let accountPhone: String;let payload: Payload
+        /// true=op 01 临时钥匙；false=op 31 直领（长期/分享授权）；旧记录没有此字段为 nil。
+        let usedFallback: Bool?
     }
     public struct Receipt: Codable {
         public let version: Int
@@ -122,6 +124,15 @@ public struct IngeekAuthorizedKeyImport: CustomStringConvertible, CustomDebugStr
         return try IngeekClassicHandshake(authenticationPayload:material.authenticationPayload,
             backend:backend,mtu:maximumWriteLength,firstSerial:firstSerial)
     }
+    /// 是否为 op 01 回退的临时钥匙；nil 表示旧版本保存、未记录来源。
+    public var isTemporaryFallback: Bool? { record.usedFallback }
+    /// 领取时间（op 01 的临时钥匙自此刻起约 24 小时有效）。
+    public var downloadedAt: Date? {
+        let formatter = ISO8601DateFormatter()
+        if let date = formatter.date(from: record.downloadedAt) { return date }
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: record.downloadedAt)
+    }
     public var description: String {"IngeekAuthorizedKeyImport(target-bound,[redacted])"}
     public var debugDescription: String {description}
 }
@@ -147,6 +158,11 @@ public final class IngeekAuthorizedKeyStore {
         guard let data=try storedData() else {return nil}
         return try IngeekAuthorizedKeyImport(data:data)
     }
+    /// 删除本机已保存的授权材料（用于临时钥匙过期后重新领取）。不动本机身份与开通会话。
+    public func delete() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw IngeekAuthorizedKeyImport.Failure.storageUnavailable }
+    }
     public func save(_ credential: IngeekAuthorizedKeyImport, identity: IngeekTargetDeviceIdentity) throws -> IngeekAuthorizedKeyImport.Receipt {
         let receipt=try credential.verify(using:identity)
         if let existing=try storedData() {
@@ -157,5 +173,13 @@ public final class IngeekAuthorizedKeyStore {
         q[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         guard SecItemAdd(q as CFDictionary,nil)==errSecSuccess else {throw IngeekAuthorizedKeyImport.Failure.storageUnavailable}
         return receipt
+    }
+    /// 续期前备份旧材料。续期失败时原样恢复，避免断网/服务端拒绝后连旧钥匙都丢掉。
+    public func snapshotData() throws -> Data? { try storedData() }
+    public func restore(_ data: Data) throws {
+        try delete()
+        var q=query;q[kSecValueData as String]=data
+        q[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        guard SecItemAdd(q as CFDictionary,nil)==errSecSuccess else {throw IngeekAuthorizedKeyImport.Failure.storageUnavailable}
     }
 }

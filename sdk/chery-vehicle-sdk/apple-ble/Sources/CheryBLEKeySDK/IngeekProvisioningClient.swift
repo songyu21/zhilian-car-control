@@ -126,7 +126,23 @@ public actor IngeekProvisioningClient {
         do {
             try await persist()
             var parameters = targetParameters(target); parameters["vin"] = vin
-            let response = try await request(operation:"31",parameters:parameters)
+            // 服务端 op 31 的 keyRedownload 实际要求带 keyId（官方 SDK 逆向：{vin, deviceId, keyId, teeUUID}），
+            // op 35 会返回该账号在这台车上的钥匙记录 keyId。之前没带 keyId 时被 2017 拒绝，
+            // 现在带上它再试一次直领长期钥匙；仍然 2017 才回退 op 01 临时钥匙（24 小时）。
+            if !checked.keyID.isEmpty { parameters["keyId"] = checked.keyID }
+            // 首选 op 31 直领永久钥匙；若服务端以业务码 2017 拒绝（该 VIN 只有官方 App 的临时钥匙），
+            // 在同一次尝试内用参数（含 keyId）改走 op 01 为本机身份取 24 小时临时钥匙。
+            // 仅在业务码 == 2017 时回退；其它错误不重试。
+            var usedFallback = false
+            let response: [String:Any]
+            do {
+                response = try await request(operation:"31",parameters:parameters)
+            } catch IngeekProvisioningError.business(let code) where code == 2017 {
+                var fallbackParameters = parameters
+                fallbackParameters.removeValue(forKey: "keyId")
+                response = try await request(operation:"01",parameters:fallbackParameters)
+                usedFallback = true
+            }
             let payload = try clearPayload(response)
             guard payload["vin"] as? String == vin,
                   Self.userIDString(payload["userid"]) == credentials.dtspUserID else { throw IngeekProvisioningError.bindingMismatch }
@@ -137,19 +153,32 @@ public actor IngeekProvisioningClient {
                 material[key] = field
             }
             let record: [String:Any] = ["version":1,"targetFingerprint":target.fingerprint,"targetDeviceID":target.deviceID,
-                "vin":vin,"accountPhone":credentials.phone,"downloadedAt":ISO8601DateFormatter().string(from:Date()),"payload":material]
+                "vin":vin,"accountPhone":credentials.phone,"downloadedAt":ISO8601DateFormatter().string(from:Date()),"usedFallback":usedFallback,"payload":material]
             let credential = try IngeekAuthorizedKeyImport(data:Self.encode(record))
             // Local verification includes recipient RSA unwrap, carrier integrity and account phone.
             _ = try credential.verify(using:identity)
             let receipt = try store.save(credential,identity:identity)
             session?.downloadAttempts[vin] = "saved"; session?.stage = "saved"
-            currentStatus = .init("saved",vin:vin,message:"本机材料校验并保存完成；尚未验证实车钥匙会话")
+            currentStatus = .init("saved",vin:vin,message: usedFallback
+                ? "31 直领被服务端拒绝（业务码 2017），已改走 op 01 为本机身份取到临时钥匙（约 24 小时有效）；材料已保存，尚未验证实车"
+                : "本机材料校验并保存完成；尚未验证实车钥匙会话")
             try await persist()
             return receipt
         } catch {
             try await recordFailure(error,vin:vin)
             throw error
         }
+    }
+
+    /// 仅清除某一 VIN 的领取尝试记录，便于临时钥匙过期后重新领取；不动本机身份与开通会话。
+    public func clearDownloadAttempt(vin: String) async throws {
+        try begin(); defer { active = false }
+        try ready(vin: vin)
+        session?.downloadAttempts.removeValue(forKey: vin)
+        if ["rejected","saved","uncertain"].contains(session?.stage ?? "") { session?.stage = "ready" }
+        freshStatus = nil
+        currentStatus = .init("ready",vin:vin,message:"已清除本车的领取记录；请重新查询车辆钥匙状态后再领取")
+        try await persist()
     }
 
     private func begin() throws { guard !active else { throw IngeekProvisioningError.busy }; active = true }
@@ -179,7 +208,7 @@ public actor IngeekProvisioningClient {
          "system":configuration.system,"model":configuration.model,"brand":configuration.brand]
     }
     private func request(operation: String, parameters: [String:String], publicData: [String:String]? = nil) async throws -> [String:Any] {
-        guard ["00","35","31"].contains(operation), let saved = session, let credentials else { throw IngeekProvisioningError.notInitialized }
+        guard ["00","35","01","31"].contains(operation), let saved = session, let credentials else { throw IngeekProvisioningError.notInitialized }
         let generation = saved.binding
         let protected = try cipher.encryptUTF8(Self.encode(parameters))
         var body: [String:Any] = ["operation":operation,"parameters":protected]

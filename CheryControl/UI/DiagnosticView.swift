@@ -27,8 +27,8 @@ struct DiagnosticView: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollContentBackground(.hidden)
         .background(StudioTheme(scheme: colorScheme).background)
-        .onChange(of: enabled) { _, _ in configure() }
-        .onChange(of: redacts) { _, _ in configure() }
+        .onChangeCompat(of: enabled) { _, _ in configure() }
+        .onChangeCompat(of: redacts) { _, _ in configure() }
         .onAppear { status = DiagnosticLog.shared.status }
         .confirmationDialog(clearTitle, isPresented: $confirmingClear, titleVisibility: .visible) {
             Button("清空记录", role: .destructive) {

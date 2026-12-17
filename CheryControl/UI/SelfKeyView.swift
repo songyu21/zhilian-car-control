@@ -5,7 +5,9 @@ import SwiftUI
 struct SelfKeyView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var channel = SelfKeyChannel.shared
+    @StateObject private var renewalService = DigitalKeyService()
     @AppStorage("dkLastVIN") private var storedVIN = ""
     @AppStorage("dkSelfKeyDaemon") private var daemonOn = false
     @State private var vin = UserDefaults.standard.string(forKey: "dkLastVIN") ?? ""
@@ -18,6 +20,7 @@ struct SelfKeyView: View {
     @State private var operationError = ""
     @State private var showLog = false
     @State private var unlocked = false
+    @State private var renewNote = ""
     #if DEBUG
     @State private var showDeveloperTools = false
     @State private var expectedName = ""
@@ -115,7 +118,11 @@ struct SelfKeyView: View {
         .navigationTitle(livePairCode.map { "配对码：\($0)" } ?? "数字钥匙")
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top, spacing: 0) { pairingCodeBanner }
-        .task { channel.restoreLog(); VehicleKeyMaterial.purgeLegacyCache() }
+        .task {
+            channel.restoreLog(); VehicleKeyMaterial.purgeLegacyCache()
+            renewalService.loadLocalState()
+            await tryAutoRenew()
+        }
         .onAppear {
             if (channel.running || channel.daemonRunning),
                channel.vehicleVIN != targetVIN || !KeyAccessGate.unlocked(vin: targetVIN) { disconnect() }
@@ -123,7 +130,11 @@ struct SelfKeyView: View {
             loadAutomaticPairingParameters()
             daemonOn = channel.daemonRunning
         }
-        .onChange(of: model.selected) { previous, next in
+        .onChangeCompat(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            Task { await tryAutoRenew() }
+        }
+        .onChangeCompat(of: model.selected) { previous, next in
             if previous?.vin != next?.vin {
                 if channel.running || channel.daemonRunning { disconnect() }
                 operationError = ""
@@ -136,7 +147,7 @@ struct SelfKeyView: View {
             refreshLocalState()
             loadAutomaticPairingParameters()
         }
-        .onChange(of: channel.daemonRunning) { _, active in daemonOn = active }
+        .onChangeCompat(of: channel.daemonRunning) { _, active in daemonOn = active }
         .sheet(isPresented: $showLog) { connectionLog }
         #if DEBUG
         .toolbar {
@@ -182,21 +193,70 @@ struct SelfKeyView: View {
                 }.disabled(channel.running)
                 Text("先填写本地配置，再检查官方钥匙授权及本机材料。无需开发者授权码。")
                     .font(.caption).foregroundStyle(.secondary)
-            } else if materialReady == nil {
-                HStack(spacing: 10) { ProgressView(); Text("正在检查钥匙…") }
-            } else if materialReady == true {
-                Label("本机钥匙已保存", systemImage: "checkmark.seal.fill").foregroundStyle(theme.statusReady)
-                NavigationLink { DigitalKeyView() } label: {
-                    Label("管理本机钥匙", systemImage: "key.horizontal")
-                }.disabled(channel.running)
             } else {
-                Label(credentialPresent ? "钥匙暂不可用" : "尚未领取钥匙", systemImage: "key.fill").foregroundStyle(.orange)
-                Text(credentialPresent ? "请先检查本机钥匙，再按提示处理。" : "先为这台手机领取钥匙，再到车旁连接。")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                NavigationLink { DigitalKeyView() } label: {
-                    Label(credentialPresent ? "检查与领取钥匙" : "领取钥匙", systemImage: "arrow.down.circle")
+                NavigationLink { IngeekVendorView(authorizationOnly: true) } label: {
+                    Label("本车蓝牙配置（修改/补齐模板）", systemImage: "slider.horizontal.3")
                 }.disabled(channel.running)
+                if materialReady == nil {
+                    HStack(spacing: 10) { ProgressView(); Text("正在检查钥匙…") }
+                } else if materialReady == true {
+                    Label("本机钥匙已保存", systemImage: "checkmark.seal.fill").foregroundStyle(theme.statusReady)
+                    if renewalService.materialIsTemporary == false {
+                        Text("已领取 op 31 直领的长期/授权钥匙（不是 24 小时临时钥匙）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if let at = renewalService.materialDownloadedAt {
+                        let formatter: DateFormatter = {
+                            let f = DateFormatter()
+                            f.locale = Locale(identifier: "zh_CN")
+                            f.dateFormat = "MM-dd HH:mm"
+                            return f
+                        }()
+                        let expires = at.addingTimeInterval(24 * 3600)
+                        Text(renewalService.materialIsTemporary == true
+                             ? (expires > Date()
+                                ? "临时钥匙有效期至 \(formatter.string(from: expires))；联网打开 App 会自动续期。"
+                                : "临时钥匙已过期；联网打开 App 会自动续领。")
+                             : "钥匙已保存；若为临时钥匙，联网打开 App 会自动续领。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !renewNote.isEmpty {
+                        Text(renewNote).font(.caption).foregroundStyle(theme.statusReady)
+                    }
+                    NavigationLink { DigitalKeyView() } label: {
+                        Label("管理本机钥匙", systemImage: "key.horizontal")
+                    }.disabled(channel.running)
+                } else {
+                    Label(credentialPresent ? "钥匙暂不可用" : "尚未领取钥匙", systemImage: "key.fill").foregroundStyle(.orange)
+                    Text(credentialPresent ? "请先检查本机钥匙，再按提示处理。" : "先为这台手机领取钥匙，再到车旁连接。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    NavigationLink { DigitalKeyView() } label: {
+                        Label(credentialPresent ? "检查与领取钥匙" : "领取钥匙", systemImage: "arrow.down.circle")
+                    }.disabled(channel.running)
+                }
             }
+        }
+    }
+
+    /// App 联网打开且钥匙剩余不足 12 小时（或已过期）时自动续领；无网时直接跳过。
+    @MainActor
+    private func tryAutoRenew() async {
+        guard !targetVIN.isEmpty, !model.isDemo, KeyAccessGate.unlocked(vin: targetVIN) else { return }
+        let before = renewalService.materialDownloadedAt
+        let renewed = await renewalService.autoRenewIfNeeded(vin: targetVIN)
+        renewalService.loadLocalState()
+        if renewed {
+            refreshLocalState()
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "zh_CN")
+            formatter.dateFormat = "MM-dd HH:mm"
+            if let at = renewalService.materialDownloadedAt {
+                renewNote = "已自动续期至 " + formatter.string(from: at.addingTimeInterval(24 * 3600))
+            } else {
+                renewNote = "已自动续期"
+            }
+        } else if let before, before.addingTimeInterval(24 * 3600) <= Date(),
+                  renewalService.message.contains("网络") {
+            renewNote = "临时钥匙已过期；请连网后打开本页自动续领"
         }
     }
 
@@ -217,6 +277,32 @@ struct SelfKeyView: View {
                 Label("自动重连", systemImage: "arrow.triangle.2.circlepath")
             }
             .disabled(!channel.daemonRunning && (channel.running || !configurationReady || channel.needsPairing || model.isDemo))
+            Button {
+                channel.runNearbyScan(vin: targetVIN)
+                showLog = true
+            } label: {
+                Label("扫描附近蓝牙（排查找不到车）", systemImage: "dot.radiowaves.left.and.right")
+            }
+            .disabled(channel.running || channel.daemonRunning)
+            if channel.sessionEstablished {
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await channel.sendVehicleCommand(unlock: true) }
+                        showLog = true
+                    } label: {
+                        Label("解锁", systemImage: "lock.open").frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent).tint(theme.accent)
+                    Button {
+                        Task { await channel.sendVehicleCommand(unlock: false) }
+                        showLog = true
+                    } label: {
+                        Label("上锁", systemImage: "lock.fill").frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .listRowSeparator(.hidden)
+            }
         } header: { Text("连接") } footer: {
             Text(daemonOn ? "已开启自动重连。请保持手机蓝牙开启；后台连接受系统调度影响。"
                  : channel.running ? "本次连接保持约 4 分钟。若需自动重连，请先断开本次连接，再打开开关。"

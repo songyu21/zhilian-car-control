@@ -810,6 +810,10 @@ final class SelfKeyChannel: NSObject, ObservableObject {
     private var candidates: [UUID: (peripheral: CBPeripheral, name: String, rssi: Int)] = [:]
     private var candidateAdvertisements: [UUID: Data] = [:]
     private var expectedName = ""
+    private var neighborhoodScanActive = false
+    private var neighborhoodVIN = ""
+    private var neighborhoodSeen: [UUID: (name: String, rssi: Int)] = [:]
+    private var mismatchedCHRLogged: Set<UUID> = []
 
     // 等待点。全部在主线程上读写，不需要锁。
     private var scanWaiter: CheckedContinuation<Void, Never>?
@@ -877,6 +881,9 @@ final class SelfKeyChannel: NSObject, ObservableObject {
     /// 本轮观察记录（车端吐了哪些状态字节、写码有没有被拒），全诊断汇总用。
     private var roundStatus: [String] = []
     private var receivedPairedStatus = false
+    /// 本条链路上车端是否还在配对流程里（发过 0x2X 失败或 0x4X 要码）。
+    /// 认证包必须等它变成 0x81 之后再发，否则车端会直接丢弃。
+    private var linkPairingPending = false
     private var roundWriteError: String?
     /// 裸写（4 字节，没有帧头）正在飞，`didWriteValueFor` 回来时要认领，别错当成 send() 的回执。
     private var bareWriteInFlight = false
@@ -1265,7 +1272,7 @@ final class SelfKeyChannel: NSObject, ObservableObject {
             }
             tick += 1
             if tick % 60 == 0 {
-                log("· 常驻存活 \(tick / 60) 分钟，已收 \(frameCount) 帧")
+                log("· 常驻存活 \(tick / 60) 分钟，已收 \(frameCount) 帧 · 信号 \(lastRSSI.map { "\($0) dBm" } ?? "—")")
             }
         }
         throw CancellationError()
@@ -1309,6 +1316,7 @@ final class SelfKeyChannel: NSObject, ObservableObject {
         candidates = [:]
         candidateAdvertisements = [:]
         sessionEstablished = false
+        identityConfirmed = false
         verifiedFrameCount = 0
         sessionKey = nil
         sessionCounter = nil
@@ -1324,6 +1332,7 @@ final class SelfKeyChannel: NSObject, ObservableObject {
         postConnectNonceSeen = false
         roundStatus = []
         receivedPairedStatus = false
+        linkPairingPending = false
         roundWriteError = nil
         deferredPairCodeReason = nil
         writeReceipts.reset()
@@ -1403,6 +1412,7 @@ final class SelfKeyChannel: NSObject, ObservableObject {
         sawPairRequest = false
         roundStatus = []
         receivedPairedStatus = false
+        linkPairingPending = false
         roundWriteError = nil
         deferredPairCodeReason = nil
         if !linkAlive { writeReceipts.reset() }
@@ -1932,36 +1942,84 @@ final class SelfKeyChannel: NSObject, ObservableObject {
             throw SelfKeyError.noResponse("能力应答状态位 0x\(String(format: "%02x", hello.responseStatus ?? 0))")
         }
 
-        // ② 认证：载荷按 122B 一片切（首片 len 写总长，后续片写本片长度）。
-        // 总长不是固定的：info 恒 147，df 可变，所以整条可能 217 / 218 …，分片数按实际算。
-        let capacity = 122
+        // ② 认证前先等系统配对收尾：车端在 0x2X/0x4X 之后、0x81 之前，
+        // 会把收到的认证包直接丢弃（实测 15:19 那轮就是这样：包发出 3 秒后才 0x81）。
+        if linkPairingPending {
+            detail = "等待系统配对完成…"
+            log("· 车端还在配对流程里，先等 0x81 再发认证包（最多 40 秒）")
+            let pairingDeadline = Date().addingTimeInterval(40)
+            while linkPairingPending, linkAlive, Date() < pairingDeadline {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if linkPairingPending {
+                throw SelfKeyError.pairingRequired
+            }
+            log("✓ 配对已完成，继续发认证包")
+        }
+
+        // ② 认证分片：按规范分片器的口径。
+        //   单片 → cmd 0xA1；多片 → 首片 cmd 0xF0+片数、后续片倒数（0xF1…）。
+        //   每片容量 = min(协商出的 ATT MTU, 180) - 9：车端应用层只接得住 180，
+        //   按手机协商出来的 227 去切会被整包拒掉。
+        let negotiated = (peripheral?.maximumWriteValueLength(for: .withResponse) ?? 0) + 3
+        let capacity = max(20, min(negotiated > 0 ? negotiated : 180, 180) - 9)
         let pieces = (payload.count + capacity - 1) / capacity
         #if DIST_BUILD
         detail = "正在认证…"
         #else
         detail = "发送握手数据（\(payload.count)B 分 \(pieces) 片）…"
         #endif
-        if payload.count <= capacity {
-            try await send(DKFrame.encode(type: 0x02, cmd: 0xf2, messageId: 0x0001,
-                                          payload: payload, declaredLength: payload.count))
-        } else {
-            for index in 0..<pieces {
-                let start = index * capacity
-                let slice = payload.subdata(in: start..<min(start + capacity, payload.count))
-                try await send(DKFrame.encode(type: 0x02,
-                                              cmd: index == 0 ? 0xf2 : UInt8(pieces - index),
-                                              messageId: 0x0001,
-                                              payload: slice,
-                                              declaredLength: index == 0 ? payload.count : slice.count))
+        // ③ 车端给 32 字节加密 challenge。
+        // 续片标记有两种口径：规范分片器用「剩余片数」倒数（01…），瑞云笔记里
+        // 记录的应答侧则是 F1…FF。车端认哪一种没有实测结论，所以先按规范发，
+        // 6 秒没应答再用另一种口径重发一次，日志里能看出哪次被接受。
+        var reply: DKFrame?
+        for (attempt, scheme) in ["规范倒数", "F 系倒数"].enumerated() {
+            if attempt > 0 {
+                log("· 认证包没等到应答，换一种续片标记再发一次（\(scheme)）")
             }
+            if pieces <= 1 {
+                try await send(DKFrame.encode(type: 0x02, cmd: 0xa1, messageId: 0x0001,
+                                              payload: payload, declaredLength: payload.count))
+            } else {
+                for index in 0..<pieces {
+                    let start = index * capacity
+                    let slice = payload.subdata(in: start..<min(start + capacity, payload.count))
+                    let cmd: UInt8
+                    if index == 0 {
+                        cmd = UInt8(0xf0 + pieces)
+                    } else if attempt == 0 {
+                        cmd = UInt8(pieces - index)              // 规范：01、02…
+                    } else {
+                        cmd = UInt8(0xf0 + (pieces - index))     // 另一口径：F1、F2…
+                    }
+                    try await send(DKFrame.encode(type: 0x02,
+                                                  cmd: cmd,
+                                                  messageId: 0x0001,
+                                                  payload: slice,
+                                                  declaredLength: index == 0 ? payload.count : slice.count))
+                }
+            }
+            #if !DIST_BUILD
+            log("→ 握手数据已发（\(payload.count)B / \(pieces) 片，标记口径：\(scheme)）")
+            #endif
+            // 车端认证应答的 messageID 实测是 0x90（不是 0x64），前 6 字节是
+            // [应答序号2][应答ID][阶段][结果][错误码]，后面才是 32 字节密文。
+            reply = await awaitFrame(timeout: 8, matching: {
+                ($0.type == 0x90 || $0.type == 0x64) && $0.payload.count >= 38
+            })
+            if reply != nil { break }
         }
-        #if !DIST_BUILD
-        log("→ 握手数据已发（\(payload.count)B / \(pieces) 片）")
-        #endif
-
-        // ③ 车端给 32 字节加密 challenge
-        guard let reply = await awaitFrame(timeout: 6, matching: { $0.type == 0x64 && $0.payload.count >= 38 }) else {
-            throw SelfKeyError.noResponse("认证后没收到应答")
+        guard let reply else {
+            throw SelfKeyError.noResponse("认证后没收到应答（两种续片标记都试过）")
+        }
+        if reply.payload.count >= 6 {
+            let answerID = reply.payload[2], stage = reply.payload[3]
+            let result = reply.payload[4], errorCode = reply.payload[5]
+            log("← 认证应答 前缀 序号=\(reply.payload.prefix(2).dkHex) ID=0x\(String(format: "%02x", answerID)) 阶段=0x\(String(format: "%02x", stage)) 结果=\(result) 错误码=\(errorCode)")
+            if errorCode != 0 {
+                throw SelfKeyError.noResponse("车端拒绝认证（错误码 \(errorCode)，阶段 0x\(String(format: "%02x", stage))）—— 材料可能不属于这台车或已失效")
+            }
         }
         let enc = reply.payload.subdata(in: 6..<reply.payload.count)
         guard enc.count == 32 else { throw SelfKeyError.crypto("应答长度 \(enc.count)B，不符合预期") }
@@ -1991,8 +2049,13 @@ final class SelfKeyChannel: NSObject, ObservableObject {
         try await send(DKFrame.encode(type: 0x03, cmd: 0xa1, messageId: 0x0002, payload: cipher))
         log("→ 会话请求 80B（随机数 \(nonce.dkHex)）")
 
-        guard let reply = await awaitFrame(timeout: 6, matching: { $0.type == 0x64 && $0.payload.count >= 86 }) else {
+        guard let reply = await awaitFrame(timeout: 8, matching: {
+            ($0.type == 0x90 || $0.type == 0x64) && $0.payload.count >= 86
+        }) else {
             throw SelfKeyError.noResponse("会话请求没有回应")
+        }
+        if reply.payload.count >= 6, reply.payload[5] != 0 {
+            throw SelfKeyError.noResponse("车端拒绝会话（错误码 \(reply.payload[5])）")
         }
         let enc = reply.payload.subdata(in: 6..<reply.payload.count)
         let opened = try DKCrypto.aesCBC(enc, key: rootKey, iv: DKCrypto.zeroIV, encrypt: false)
@@ -2040,6 +2103,101 @@ final class SelfKeyChannel: NSObject, ObservableObject {
         log("     会话已锁住 \(Int(sessionHoldSeconds)) 秒，期间别退出本页、别点停止。")
         if pendingPairCode != nil || wasPairingBlocked {
             Task { await postSessionPairing() }
+        }
+        // 会话建好后 2 秒再报「账户身份」（与安卓端一致）。门锁只看会话，
+        // 但启动认证（PEPS）要车端知道这个会话属于哪个账号的哪台手机。
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
+    /// 向车端报「账户身份」：`80 len 10 01 role 11 uidLen uid… 12 devLen dev…`，
+    /// 用会话密钥封装、帧类型 0x04。车端回 `90` 应答，解出 `80 … E0 结果 E1 原因`。
+    /// 安卓端在会话建立后 2 秒自动发；E0=1 表示车端确认了这个账号身份。
+    @Published private(set) var identityConfirmed = false
+    func sendAccountIdentity() async {
+        guard sessionEstablished, running, let cracker else { return }
+        do {
+            let session = try KeychainStore.loadActiveCherySession()
+            let userID = session?.sdk["dtspUserId"]?.text ?? ""
+            let storage = try IngeekTargetIdentityKeychain(namespace: DigitalKeyConstants.identityNamespace)
+            guard let identity = try IngeekTargetDeviceIdentity.loadExisting(
+                      backend: .recoveredAndroidSoftwareClassic, storage: storage) else {
+                log("· 本机没有钥匙身份记录，跳过账户身份上报"); return
+            }
+            let deviceID = identity.record.deviceID
+            guard userID.range(of: "^[A-Za-z0-9_.-]{1,120}$", options: .regularExpression) != nil,
+                  deviceID.range(of: "^[A-Za-z0-9_.-]{1,120}$", options: .regularExpression) != nil else {
+                log("✗ 账户身份字段格式不对（用户 ID 或设备 ID 含非法字符），跳过上报"); return
+            }
+            let uid = Data(userID.utf8), dev = Data(deviceID.utf8)
+            let role: UInt8 = 0   // 0 = 车主
+            var tlv = Data([0x80, UInt8(uid.count + 7 + dev.count), 0x10, 0x01, role, 0x11, UInt8(uid.count)])
+            tlv += uid
+            tlv += Data([0x12, UInt8(dev.count)])
+            tlv += dev
+            let sealed = try cracker.seal(tlv)
+            try await send(DKFrame.encode(type: 0x04, cmd: 0xa1, messageId: 0x0012, payload: sealed))
+            log("→ 账户身份已报（用户 \(userID.prefix(4))…，设备 \(deviceID.prefix(8))…，角色 车主）")
+            guard let reply = await awaitFrame(timeout: 8, matching: {
+                ($0.type == 0x90 || $0.type == 0x64) && $0.payload.count >= 6
+            }) else {
+                log("· 账户身份 8 秒内没有应答"); return
+            }
+            let answerID = reply.payload[2], errorCode = reply.payload[5]
+            log("← 身份应答 ID=0x\(String(format: "%02x", answerID)) 结果=\(reply.payload[4]) 错误码=\(errorCode)")
+            guard errorCode == 0 else {
+                log("✗ 车端拒绝账户身份（错误码 \(errorCode)）"); return
+            }
+            guard let body = cracker.open(Data(reply.payload.dropFirst(6))), body.count >= 5, body[0] == 0x80 else {
+                log("· 身份应答没能解出 TLV（长度 \(reply.payload.count - 6)B）"); return
+            }
+            var i = 2, result: Int?, reason: Int?
+            while i + 1 < body.count {
+                let tag = body[i], len = Int(body[i + 1])
+                guard i + 2 + len <= body.count else { break }
+                if tag == 0xe0, len == 1 { result = Int(body[i + 2]) }
+                if tag == 0xe1, len >= 1 { reason = Int(body[i + 2]) }
+                i += 2 + len
+            }
+            if result == 1 {
+                identityConfirmed = true
+                log("✓ 车端已确认账户身份（E0=1）—— 现在可以进车按启动键试试")
+            } else {
+                log("✗ 车端未确认账户身份（E0=\(result.map(String.init) ?? "无") 原因=\(reason.map(String.init) ?? "无")）")
+            }
+        } catch {
+            log("✗ 账户身份上报失败：\((error as? LocalizedError)?.errorDescription ?? String(describing: error))")
+        }
+    }
+
+    /// 会话建立后主动发一条车控指令（解锁 / 上锁）。
+    /// 明文结构来自 Android 客户端：`01 03 01 01 01` 解锁、`…00` 上锁，
+    /// 外面用会话密钥封装，帧类型 0x04 / 命令 0xA1。
+    func sendVehicleCommand(unlock: Bool) async {
+        guard sessionEstablished, running else {
+            log("· 会话还没建立，先点「连接车辆」")
+            return
+        }
+        guard let cracker else { log("✗ 会话密钥还没准备好"); return }
+        let plain = unlock ? Data([0x01, 0x03, 0x01, 0x01, 0x01]) : Data([0x01, 0x03, 0x01, 0x01, 0x00])
+        do {
+            let sealed = try cracker.seal(plain)
+            try await send(DKFrame.encode(type: 0x04, cmd: 0xa1, messageId: 0x0010, payload: sealed))
+            log("→ \(unlock ? "解锁" : "上锁")指令已发（密文 \(sealed.count)B，计数器 \(cracker.txCounterFingerprint)…）")
+            if let reply = await awaitFrame(timeout: 6, matching: { $0.type == 0x90 }) {
+                log("← 指令应答 \(reply.hexBrief)")
+                if let body = cracker.open(reply.payload) {
+                    log("   应答解出 \(body.count) 字节：\(body.prefix(16).dkHex)…")
+                } else {
+                    log("   应答没能用会话密钥解开（可能是明文状态帧）")
+                }
+            } else {
+                log("· 指令 6 秒内没有应答；请看实车是否有反应")
+            }
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            log("✗ 指令发送失败：\(message)")
         }
     }
 
@@ -2551,6 +2709,51 @@ extension SelfKeyChannel: CBCentralManagerDelegate {
     ///
     /// 之所以做成一次跑完，是因为一轮只验一个假设会让人来回跑十几次；
     /// 按已验证的类型 2 配置只跑一轮，不轮流发送猜测候选码。
+    /// 只读诊断：全量扫描附近所有蓝牙广播并写进日志，不连接、不认证。
+    func runNearbyScan(seconds: Double = 10, vin: String = "") {
+        guard !running, !daemonRunning else {
+            log("· 正在连接/常驻中，先断开再扫描附近蓝牙。")
+            return
+        }
+        neighborhoodSeen.removeAll()
+        neighborhoodScanActive = true
+        neighborhoodVIN = vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        ensureCentral()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.waitPoweredOn()
+                self.log("===== 扫描附近蓝牙（\(Int(seconds)) 秒，全量）=====")
+                let configured = (try? SelfPairingConfigurationStore.expectedName(vin: self.neighborhoodVIN)) ?? ""
+                self.expectedName = configured
+                self.log("· 当前配置的期望广播名：\(configured.isEmpty ? "(未配置)" : configured)")
+                self.central?.scanForPeripherals(withServices: nil,
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                self.central?.stopScan()
+                self.neighborhoodScanActive = false
+                let list = self.neighborhoodSeen.values.sorted { $0.rssi > $1.rssi }
+                let named = list.filter { !$0.name.isEmpty && $0.name != "(无名称)" }
+                let chr = named.filter { $0.name.hasPrefix("CHR") }
+                self.log("· 共发现 \(list.count) 个蓝牙设备（有名称 \(named.count) 个，CHR 开头 \(chr.count) 个）")
+                for item in named.prefix(30) {
+                    let mark = item.name.hasPrefix("CHR")
+                        ? (item.name == self.expectedName ? "  ← 与配置一致" : "  ← CHR，但与配置不一致")
+                        : ""
+                    self.log("  · 附近：\(item.name)  \(item.rssi) dBm\(mark)")
+                }
+                if chr.isEmpty {
+                    self.log("· 没发现任何 CHR 开头的广播：先用实体钥匙解锁/开门或给车通电唤醒，手机贴近驾驶侧车门再扫。")
+                }
+                self.log("· 上面标了「与配置不一致」的，若它是本车，点「连接车辆」时会按原始 ID 自动核对并纠正。")
+            } catch {
+                self.neighborhoodScanActive = false
+                let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+                self.log("✗ 附近蓝牙扫描失败：\(message)")
+            }
+        }
+    }
+
     func runDiagnostic(expectedName: String, vin: String) {
         guard KeyAccessGate.unlocked(vin: vin) else {
             fail("请先在「蓝牙钥匙本地配置」保存当前车辆的配置。")
@@ -2956,6 +3159,32 @@ extension SelfKeyChannel: CBCentralManagerDelegate {
 
     private func handleDiscover(_ peripheral: CBPeripheral, name: String, rssi: Int, adv: String = "",
                                 manufacturer: Data? = nil) {
+        if rssi != 127 {
+            if neighborhoodScanActive {
+                let display = name.isEmpty ? "(无名称)" : name
+                if name.hasPrefix("CHR"), !neighborhoodVIN.isEmpty {
+                    if (try? SelfPairingConfigurationStore.healAdvertisedName(name, vin: neighborhoodVIN)) == true {
+                        log("✓ \(name) 与本车原始 ID 的派生值一致，已把本机配置的广播名纠正为它")
+                    }
+                }
+                if let old = neighborhoodSeen[peripheral.identifier] {
+                    if rssi > old.rssi { neighborhoodSeen[peripheral.identifier] = (display, rssi) }
+                } else {
+                    neighborhoodSeen[peripheral.identifier] = (display, rssi)
+                    log("· 附近发现 \(display)  \(rssi) dBm  id=\(peripheral.identifier.uuidString.prefix(8))…")
+                }
+                return
+            }
+            if name.hasPrefix("CHR"), !expectedName.isEmpty, name != expectedName, !pairingVIN.isEmpty,
+               (try? SelfPairingConfigurationStore.healAdvertisedName(name, vin: pairingVIN)) == true {
+                log("✓ 扫到本车真实广播名 \(name)，与原始 ID 的派生值一致，已自动纠正配置并按它连接")
+                expectedName = name
+            }
+            if name.hasPrefix("CHR"), !expectedName.isEmpty, name != expectedName,
+               mismatchedCHRLogged.insert(peripheral.identifier).inserted {
+                log("· 发现别的 CHR 广播 \(name)（\(rssi) dBm），与期望 \(expectedName) 不一致，已忽略")
+            }
+        }
         guard rssi != 127,
               SelfKeyFlowPolicy.acceptsAdvertisement(name: name, expectedName: expectedName,
                   identifier: peripheral.identifier, selectedIdentifier: self.peripheral?.identifier) else { return }
@@ -3429,6 +3658,11 @@ extension SelfKeyChannel: CBPeripheralDelegate {
         rxNotifyCount += 1
         rxNotifyBytes += data.count
         if rxFirstBytes.isEmpty { rxFirstBytes = data.prefix(4).dkHex }
+        if phase == .handshaking {
+            // 握手阶段也记录每一个上行包：车端若回了错误码或短状态字节，
+            // 这里能立刻看出来，不用等到超时才知道「它其实说话了」。
+            log("· 握手期上行 \(data.count) 字节 \(data.prefix(16).dkHex)\(data.count > 16 ? "…" : "")")
+        }
         if phase == .session || pairProbeRunning {
             // 会话建立后（或三段观察期间）每一包都记一行，发行版也留：
             // 不带明文，只要大小和首字节。
@@ -3444,15 +3678,19 @@ extension SelfKeyChannel: CBPeripheralDelegate {
             case "20":
                 log("← FFE1 \(data.dkHex)：车端报「配对未通过」（0x2X）")
                 roundStatus.append(first)
+                linkPairingPending = true
                 pairingState.failed(vin: pairingVIN)
             case "10":
                 log("← FFE1 \(data.dkHex)：配对窗口未开（0x1X）")
             case "40":
                 log("← FFE1 \(data.dkHex)：车端在要配对码（0x4X）")
                 sawPairRequest = true
+                linkPairingPending = true
                 writePairCodeBare(reason: "FFE1 索取")
             case "81":
                 log("← FFE1 \(data.dkHex)：车端报「配对完成」（0x81）")
+                linkPairingPending = false
+                receivedPairedStatus = true
                 pairingState.paired(vin: pairingVIN)
                 finishPairingDisplay()
             default:
